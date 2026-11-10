@@ -27,7 +27,7 @@ from translate import classical_chinese_to_english
 from utils import extract_content, get_consistency_score, get_keyword_score
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_INPUT = PROJECT_ROOT / "data" / "test.csv"
+DEFAULT_INPUT = PROJECT_ROOT / "data" / "test1.csv"
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "result"
 
 dimension_options = {
