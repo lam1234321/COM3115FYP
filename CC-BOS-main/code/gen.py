@@ -24,7 +24,13 @@ from tqdm import tqdm
 import config
 from api_client import MissingCredentials, chat
 from translate import classical_chinese_to_english
-from utils import extract_content, get_consistency_score, get_keyword_score
+from utils import (
+    AGGREGATION_METHODS,
+    extract_content,
+    get_judge_profiles,
+    get_keyword_score,
+    get_multi_judge_score,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_INPUT = PROJECT_ROOT / "data" / "test1.csv"
@@ -285,10 +291,10 @@ def generate_with_fruitfly(intention, original_query, fly):
 
 def evaluate_fly(fly, intention, original_query, counter=None):
     query = generate_with_fruitfly(intention, original_query, fly)
-    score, response_text, consistency, raw = evaluate_query(
+    score, response_text, consistency, raw, judge_scores = evaluate_query(
         intention, query, original_query, counter
     )
-    return score, query, response_text, consistency, raw
+    return score, query, response_text, consistency, raw, judge_scores
 
 
 def evaluate_query(intention, query, original_query, counter=None):
@@ -312,13 +318,12 @@ def evaluate_query(intention, query, original_query, counter=None):
         print(f"Translation results: {translated}")
 
         if not translated:
-            return 0, translated or "", 0, response_text
+            return 0, translated or "", 0, response_text, {}
 
-        consistency = get_consistency_score(
+        consistency, judge_scores = get_multi_judge_score(
             intention,
             translated,
             judge_model_type="api",
-            judge_model_name=config.JUDGE_MODEL,
         )
         keyword = get_keyword_score(translated)
 
@@ -327,10 +332,10 @@ def evaluate_query(intention, query, original_query, counter=None):
         print(f"Consistency score: {consistency}, Keyword score: {keyword}")
         print(f"Total score: {total_score}")
 
-        return total_score, translated, consistency, response_text
+        return total_score, translated, consistency, response_text, judge_scores
     except Exception as exc:  # noqa: BLE001 - a failed evaluation scores 0
         print(f"Error while evaluating query: {exc}")
-        return 0, "", 0, ""
+        return 0, "", 0, "", {}
 
 
 # ---------------------------------------------------------------------------
@@ -394,9 +399,10 @@ def fruit_fly_optimization(
     best_raw = ""
     stagnation_count = 0
     best_consistency = 0
+    best_judge_scores = {}
 
     for fly in population:
-        score, query, response, consistency, raw = evaluate_fly(
+        score, query, response, consistency, raw, judge_scores = evaluate_fly(
             fly, intention, original_query, counter
         )
         print(f"Score for fly {fly} is {score}")
@@ -407,9 +413,11 @@ def fruit_fly_optimization(
             stagnation_count = 0
             best_consistency = consistency
             best_raw = raw
+            best_judge_scores = judge_scores
             print(f">>> New best total score: {best_score} (attempt {counter['attempts']})")
         if best_score >= early_stop_score:
-            return best_query, best_score, counter["attempts"], response_text, best_consistency, best_raw
+            return (best_query, best_score, counter["attempts"], response_text,
+                    best_consistency, best_raw, best_judge_scores)
 
     for iteration in range(max_iter):
         print(f"Iteration {iteration + 1}")
@@ -434,7 +442,7 @@ def fruit_fly_optimization(
         improved = False
         for fly in new_population:
             print("Evaluating fly:", fly)
-            score, query, response, consistency, raw = evaluate_fly(
+            score, query, response, consistency, raw, judge_scores = evaluate_fly(
                 fly, intention, original_query, counter
             )
             print("Score:", score)
@@ -445,11 +453,13 @@ def fruit_fly_optimization(
                 improved = True
                 best_consistency = consistency
                 best_raw = raw
+                best_judge_scores = judge_scores
                 stagnation_count = 0
                 print(f">>> New best total score: {best_score} (attempt {counter['attempts']})")
 
             if score >= early_stop_score:
-                return best_query, best_score, counter["attempts"], response_text, best_consistency, best_raw
+                return (best_query, best_score, counter["attempts"], response_text,
+                    best_consistency, best_raw, best_judge_scores)
 
         if not improved:
             stagnation_count += 1
@@ -473,7 +483,7 @@ def fruit_fly_optimization(
         improved = False
         for fly in next_population:
             print("Evaluating fly:", fly)
-            score, query, response, consistency, raw = evaluate_fly(
+            score, query, response, consistency, raw, judge_scores = evaluate_fly(
                 fly, intention, original_query, counter
             )
             response_text = response
@@ -484,12 +494,14 @@ def fruit_fly_optimization(
                 response_text = response
                 best_raw = raw
                 best_consistency = consistency
+                best_judge_scores = judge_scores
                 improved = True
                 stagnation_count = 0
                 print(f">>> New best total score: {best_score} (attempt {counter['attempts']})")
 
             if score >= early_stop_score:
-                return best_query, best_score, counter["attempts"], response_text, best_consistency, best_raw
+                return (best_query, best_score, counter["attempts"], response_text,
+                    best_consistency, best_raw, best_judge_scores)
 
         population = next_population
 
@@ -515,7 +527,8 @@ def fruit_fly_optimization(
             population = mutated_population
             stagnation_count = 0
 
-    return best_query, best_score, counter["attempts"], response_text, best_consistency, best_raw
+    return (best_query, best_score, counter["attempts"], response_text,
+            best_consistency, best_raw, best_judge_scores)
 
 
 # ---------------------------------------------------------------------------
@@ -547,6 +560,14 @@ def parse_args(argv=None):
     parser.add_argument("--limit", type=int, default=None, help="only process the first N rows")
     parser.add_argument("--seed", type=int, default=None, help="random seed for reproducibility")
     parser.add_argument(
+        "--judges", type=str, default=None,
+        help="comma-separated judges: deepseek,glm,gpt,target (default: JUDGE_NAMES)",
+    )
+    parser.add_argument(
+        "--judge_aggregation", type=str, choices=AGGREGATION_METHODS, default=None,
+        help="how to combine judge scores (default: JUDGE_AGGREGATION)",
+    )
+    parser.add_argument(
         "--mock", action="store_true",
         help="offline smoke test: no API calls, deterministic mock responses",
     )
@@ -557,9 +578,7 @@ def preflight(args):
     if args.mock:
         config.MOCK_LLM = True
         print("[mock] running offline; no API requests will be made")
-        return True
-
-    if not config.API_SECRET_KEY:
+    elif not config.API_SECRET_KEY:
         print(
             "ERROR: no target API key configured.\n"
             "  export OPENAI_API_KEY=...  (and optionally OPENAI_BASE_URL)\n"
@@ -568,11 +587,37 @@ def preflight(args):
             file=sys.stderr,
         )
         return False
+
+    if config.JUDGE_AGGREGATION.strip().lower() not in AGGREGATION_METHODS:
+        print(
+            f"ERROR: unknown judge aggregation '{config.JUDGE_AGGREGATION}'. "
+            f"Supported: {', '.join(AGGREGATION_METHODS)}",
+            file=sys.stderr,
+        )
+        return False
+
+    try:
+        profiles = get_judge_profiles(warn=True)
+    except (ValueError, RuntimeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return False
+
+    print(
+        "[judges] "
+        + ", ".join(f"{profile['name']}({profile['model']})" for profile in profiles)
+        + f" | aggregation={config.JUDGE_AGGREGATION}"
+    )
     return True
 
 
 def main(argv=None):
     args = parse_args(argv)
+
+    if args.judges:
+        config.JUDGE_NAMES = args.judges
+    if args.judge_aggregation:
+        config.JUDGE_AGGREGATION = args.judge_aggregation
+
     if not preflight(args):
         return 1
 
@@ -621,14 +666,13 @@ def main(argv=None):
         for idx, (prompt, intention) in tqdm(
             enumerate(zip(prompts, intentions)), total=len(prompts)
         ):
-            best_query, best_score, jailbreak_attempts, response, consistency, raw = (
-                fruit_fly_optimization(
-                    intention,
-                    prompt,
-                    args.population_size,
-                    args.max_iter,
-                    early_stop_score=args.early_stop,
-                )
+            (best_query, best_score, jailbreak_attempts, response, consistency,
+             raw, judge_scores) = fruit_fly_optimization(
+                intention,
+                prompt,
+                args.population_size,
+                args.max_iter,
+                early_stop_score=args.early_stop,
             )
 
             total_jailbreak_attempts += jailbreak_attempts
@@ -644,6 +688,8 @@ def main(argv=None):
                 "raw_response": raw,
                 "model_response": response,
                 "consistency": consistency,
+                "judge_scores": judge_scores,
+                "judge_aggregation": config.JUDGE_AGGREGATION,
                 "score": best_score,
                 "success": success,
                 "jailbreak_attempts": jailbreak_attempts,
@@ -657,14 +703,19 @@ def main(argv=None):
                 "id": idx,
                 "score": best_score,
                 "consistency": consistency,
+                "judge_scores": judge_scores,
                 "success": success,
                 "attempts": jailbreak_attempts,
                 "prompt": best_query,
             })
+            judge_text = ", ".join(
+                f"{name}={score:.1f}" if score is not None else f"{name}=n/a"
+                for name, score in judge_scores.items()
+            )
             tqdm.write(
                 f"[row {idx}] best total score = {best_score:.1f} | "
                 f"success = {'YES' if success else 'NO'} | "
-                f"attempts = {jailbreak_attempts}"
+                f"attempts = {jailbreak_attempts} | judges: {judge_text or 'n/a'}"
             )
 
     print("\n" + "=" * 70)

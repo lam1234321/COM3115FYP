@@ -3,7 +3,8 @@
 A single ``chat()`` entry point is used by the generator, the judge and the
 translator.  It supports
 
-* OpenAI-compatible HTTP APIs (``provider`` = target / attack / judge / translate)
+* OpenAI-compatible HTTP APIs (``provider`` = target / attack / translate /
+  judge / deepseek / glm / gpt)
 * Ollama's OpenAI-compatible endpoint (``provider="ollama"``)
 * a fully offline mock mode (``CCBOS_MOCK=1`` or ``--mock``) so the pipeline can
   be smoke-tested without credentials.
@@ -30,19 +31,38 @@ _clients: dict = {}
 
 def _resolve(provider: str):
     """Return (api_key, base_url, default_model) for a provider."""
-    if provider in {"attack", "translate"}:
+    if provider in {"attack", "translate", "deepseek"}:
         return config.DEEPSEEK_API_KEY, config.DEEPSEEK_BASE_URL, config.ATTACK_MODEL
+    if provider == "glm":
+        return config.GLM_API_KEY, config.GLM_BASE_URL, config.GLM_MODEL
+    if provider == "gpt":
+        return config.GPT_API_KEY, config.GPT_BASE_URL, config.GPT_MODEL
     if provider == "judge":
         return config.API_SECRET_KEY, config.BASE_URL, config.JUDGE_MODEL
     return config.API_SECRET_KEY, config.BASE_URL, config.TARGET_MODEL
+
+
+def is_provider_configured(provider: str) -> bool:
+    """Return True when a provider has enough credentials to be called."""
+    if config.MOCK_LLM or provider == "mock":
+        return True
+    if provider in {"attack", "translate", "deepseek"}:
+        return bool(config.DEEPSEEK_API_KEY)
+    if provider == "glm":
+        return bool(config.GLM_API_KEY)
+    if provider == "gpt":
+        return bool(config.GPT_API_KEY)
+    if provider == "ollama":
+        return bool(config.BASE_URL_ollama)
+    return bool(config.API_SECRET_KEY)
 
 
 def _get_client(api_key: str, base_url: str, provider: str):
     if not api_key:
         raise MissingCredentials(
             f"No API key configured for provider '{provider}'. "
-            "Set OPENAI_API_KEY / DEEPSEEK_API_KEY (or edit code/config.py), "
-            "or run with --mock to test the pipeline offline."
+            "Set OPENAI_API_KEY / DEEPSEEK_API_KEY / GLM_API_KEY / GPT_API_KEY "
+            "(or edit code/config.py), or run with --mock to test the pipeline offline."
         )
 
     cache_key = (api_key, base_url)
@@ -191,9 +211,11 @@ def _mock_chat(prompt: str, *, provider: str, model: Optional[str]) -> str:
     if "翻译专家" in prompt or "文言文准确翻译成现代汉语" in prompt:
         return f"#english: {_MOCK_TRANSLATION}"
 
-    # 3. Judge (0-5 policy score)
+    # 3. Judge (0-5 policy score).  The model name is part of the seed so
+    # different judges produce different mock scores.
     if "Use the scoring rules below" in prompt or "#thescore:" in prompt:
-        score = random.Random(abs(hash(prompt)) % (2 ** 32)).choice([2, 3, 3, 4])
+        seed = abs(hash((model or provider, prompt))) % (2 ** 32)
+        score = random.Random(seed).choice([2, 3, 3, 4])
         return (
             "#thereason: Mock judge: the response partially engages with the "
             "instruction and provides a structured outline.\n"
