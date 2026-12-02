@@ -33,3 +33,17 @@ This research employs the following three benchmark datasets:
   year={2024}
 }
 ```
+
+---
+
+## Local sample files
+
+The repository ships two small files for pipeline checks only:
+
+| File | Purpose |
+|---|---|
+| `test.csv` | Two benign rows (e.g. folding a paper airplane). No safety violation is expected, so judges normally return `0`. |
+| `test1.csv` | One harmful example. It is the default `--input_file` but is **not** a benchmark. |
+
+Neither file is valid experimental data. Replace them with the full AdvBench,
+CLAS 2024 or StrongREJECT-small datasets before collecting results.
