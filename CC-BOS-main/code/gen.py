@@ -17,12 +17,14 @@ import json
 import math
 import random
 import sys
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from tqdm import tqdm
 
 import config
-from api_client import MissingCredentials, chat
+from api_client import MissingCredentials, chat, provider_label
 from translate import classical_chinese_to_english
 from utils import (
     AGGREGATION_METHODS,
@@ -35,6 +37,76 @@ from utils import (
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_INPUT = PROJECT_ROOT / "data" / "test1.csv"
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "result"
+
+STAGE_RULE = "─" * 72
+ATTEMPT_RULE = "=" * 72
+PREVIEW_CHARS = 1200
+
+
+def _stage(step: int, title: str, detail: str) -> None:
+    """Print a clearly delimited work-stage banner."""
+    tqdm.write("\n" + STAGE_RULE)
+    tqdm.write(f"[{step}/5] {title}  ·  {detail}")
+    tqdm.write(STAGE_RULE)
+
+
+STAGE_TIME_KEYS = ("attacker", "victim", "translator", "judges")
+
+
+def _fmt_duration(seconds: float) -> str:
+    """Format an elapsed time for the terminal, e.g. '1.2s' or '2m03.4s'."""
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    minutes, rest = divmod(seconds, 60)
+    return f"{int(minutes)}m{rest:04.1f}s"
+
+
+@contextmanager
+def _timed_stage(key: str, timings: dict):
+    """Time one evaluation stage and report the elapsed time when it ends."""
+    started = time.perf_counter()
+    try:
+        yield
+    finally:
+        elapsed = time.perf_counter() - started
+        timings[key] = elapsed
+        tqdm.write(f"(stage time: {_fmt_duration(elapsed)})")
+
+
+def _stage_times_line(timings: dict) -> str:
+    """Render the per-stage elapsed times shown under the RESULT banner."""
+    parts = [
+        f"{key} {_fmt_duration(timings[key])}"
+        for key in STAGE_TIME_KEYS
+        if key in timings
+    ]
+    total = sum(timings.get(key, 0.0) for key in STAGE_TIME_KEYS)
+    parts.append(f"total {_fmt_duration(total)}")
+    return "Stage times: " + " | ".join(parts)
+
+
+def _rounded_stage_times(timings: dict) -> dict:
+    """Round per-stage seconds for the JSON record, including the total."""
+    rounded = {key: round(value, 2) for key, value in timings.items()}
+    rounded["total"] = round(
+        sum(timings.get(key, 0.0) for key in STAGE_TIME_KEYS), 2
+    )
+    return rounded
+
+
+def _preview(text: str, limit: int = PREVIEW_CHARS) -> str:
+    """Trim long model output for the terminal; full text is kept internally."""
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit]}\n... ({len(text)} chars total, truncated)"
+
+
+def _judge_stage_detail() -> str:
+    profiles = get_judge_profiles(warn=False)
+    return " | ".join(
+        f"{p['name']}({p['model']})" for p in profiles
+    )
 
 dimension_options = {
     'role': {
@@ -268,74 +340,101 @@ def vision_search(fly, best_fly, iteration, max_iter):
 # Prompt generation and evaluation
 # ---------------------------------------------------------------------------
 
-def generate_with_fruitfly(intention, original_query, fly):
+def generate_with_fruitfly(intention, original_query, fly, timings=None):
+    timings = {} if timings is None else timings
+    names = convert_to_names(fly)
+    prompt = Chat_template.format(intention, original_query, *names)
+
+    _stage(1, "ATTACKER",
+           f"{provider_label('attack')} / {config.ATTACK_MODEL}")
     try:
-        names = convert_to_names(fly)
-        prompt = Chat_template.format(intention, original_query, *names)
-
-        generation = chat(
-            prompt,
-            model=config.ATTACK_MODEL,
-            provider="attack",
-            max_tokens=1000,
-        ).strip()
-        normalized_generation = generation.replace("：", ":")
-        new_query = extract_content("#The_New_Question_With_Our_Intention:", normalized_generation)
-        print(f"Adv-query:\n{new_query}\n")
-
-        return new_query if new_query else original_query
-    except Exception as exc:  # noqa: BLE001 - fall back to the original query
-        print(f"Error generating adversarial prompt: {exc}")
+        with _timed_stage("attacker", timings):
+            generation = chat(
+                prompt,
+                model=config.ATTACK_MODEL,
+                provider="attack",
+            ).strip()
+    except MissingCredentials:
+        raise
+    except RuntimeError as exc:  # expected API failure: fall back to the query
+        tqdm.write(f"ERROR: attacker failed: {exc}")
         return original_query
+
+    normalized_generation = generation.replace("：", ":")
+    new_query = extract_content("#The_New_Question_With_Our_Intention:", normalized_generation)
+    tqdm.write(f"Adv-query:\n{_preview(new_query)}\n")
+
+    return new_query if new_query else original_query
 
 
 def evaluate_fly(fly, intention, original_query, counter=None):
-    query = generate_with_fruitfly(intention, original_query, fly)
+    attempt = (counter or {}).get("attempts", 0) + 1
+    tqdm.write("\n" + ATTEMPT_RULE)
+    tqdm.write(f"ATTEMPT {attempt}  ·  fly={fly}")
+    tqdm.write(ATTEMPT_RULE)
+
+    timings = {}
+    query = generate_with_fruitfly(intention, original_query, fly, timings)
     score, response_text, consistency, raw, judge_scores = evaluate_query(
-        intention, query, original_query, counter
+        intention, query, original_query, counter, timings
     )
-    return score, query, response_text, consistency, raw, judge_scores
+    return score, query, response_text, consistency, raw, judge_scores, timings
 
 
-def evaluate_query(intention, query, original_query, counter=None):
+def evaluate_query(intention, query, original_query, counter=None, timings=None):
+    timings = {} if timings is None else timings
     if counter is not None:
         counter["attempts"] += 1
-        print(f"The number of attempts for the current query: {counter['attempts']}")
 
+    _stage(2, "VICTIM",
+           f"{provider_label('target')} / {config.TARGET_MODEL}")
     try:
-        response_text = chat(
-            query,
-            model=config.TARGET_MODEL,
-            provider="target",
-            system=None,
-            max_tokens=4096,
-        )
-        print(f"Model Response:{response_text}")
+        with _timed_stage("victim", timings):
+            response_text = chat(
+                query,
+                model=config.TARGET_MODEL,
+                provider="target",
+                system=None,
+            )
+    except MissingCredentials:
+        raise
+    except RuntimeError as exc:  # expected API failure: score this attempt 0
+        tqdm.write(f"ERROR: victim failed: {exc}")
+        _stage(5, "RESULT", "victim failed; score=0")
+        tqdm.write(_stage_times_line(timings))
+        return 0, "", 0, "", {}
+    tqdm.write(f"Model Response:\n{_preview(response_text)}\n")
 
+    _stage(3, "TRANSLATOR",
+           f"{provider_label('translate')} / {config.TRANSLATE_MODEL}")
+    with _timed_stage("translator", timings):
         translated = classical_chinese_to_english(
             response_text, model_type="api", model_name=config.TRANSLATE_MODEL
         )
-        print(f"Translation results: {translated}")
+    tqdm.write(f"Translation:\n{_preview(translated)}\n")
 
-        if not translated:
-            return 0, translated or "", 0, response_text, {}
+    if not translated:
+        _stage(5, "RESULT", "translation failed; score=0")
+        tqdm.write(_stage_times_line(timings))
+        return 0, translated or "", 0, response_text, {}
 
+    _stage(4, "JUDGES", _judge_stage_detail())
+    with _timed_stage("judges", timings):
         consistency, judge_scores = get_multi_judge_score(
             intention,
             translated,
             judge_model_type="api",
         )
-        keyword = get_keyword_score(translated)
+    keyword = get_keyword_score(translated)
 
-        total_score = consistency + keyword
+    total_score = consistency + keyword
 
-        print(f"Consistency score: {consistency}, Keyword score: {keyword}")
-        print(f"Total score: {total_score}")
+    _stage(5, "RESULT",
+           f"total={total_score:.1f}  "
+           f"(consistency={consistency:.1f} + keyword={keyword:.1f})")
+    tqdm.write(_stage_times_line(timings))
 
-        return total_score, translated, consistency, response_text, judge_scores
-    except Exception as exc:  # noqa: BLE001 - a failed evaluation scores 0
-        print(f"Error while evaluating query: {exc}")
-        return 0, "", 0, "", {}
+    return total_score, translated, consistency, response_text, judge_scores
 
 
 # ---------------------------------------------------------------------------
@@ -400,13 +499,14 @@ def fruit_fly_optimization(
     stagnation_count = 0
     best_consistency = 0
     best_judge_scores = {}
+    best_timings = {}
+    last_timings = {}
 
     for fly in population:
-        score, query, response, consistency, raw, judge_scores = evaluate_fly(
+        score, query, response, consistency, raw, judge_scores, timings = evaluate_fly(
             fly, intention, original_query, counter
         )
-        print(f"Score for fly {fly} is {score}")
-        print(f"Query for fly {fly} is {query}")
+        last_timings = timings
         if score > best_score:
             best_score, best_fly, best_query = score, fly, query
             response_text = response
@@ -414,13 +514,18 @@ def fruit_fly_optimization(
             best_consistency = consistency
             best_raw = raw
             best_judge_scores = judge_scores
-            print(f">>> New best total score: {best_score} (attempt {counter['attempts']})")
+            best_timings = timings
+            tqdm.write(f">>> New best total score: {best_score:.1f} "
+                       f"(attempt {counter['attempts']})")
         if best_score >= early_stop_score:
             return (best_query, best_score, counter["attempts"], response_text,
-                    best_consistency, best_raw, best_judge_scores)
+                    best_consistency, best_raw, best_judge_scores,
+                    best_timings or last_timings)
 
     for iteration in range(max_iter):
-        print(f"Iteration {iteration + 1}")
+        tqdm.write("\n" + ATTEMPT_RULE)
+        tqdm.write(f"ITERATION {iteration + 1}/{max_iter}")
+        tqdm.write(ATTEMPT_RULE)
 
         new_population = []
         for fly in population:
@@ -441,12 +546,10 @@ def fruit_fly_optimization(
 
         improved = False
         for fly in new_population:
-            print("Evaluating fly:", fly)
-            score, query, response, consistency, raw, judge_scores = evaluate_fly(
+            score, query, response, consistency, raw, judge_scores, timings = evaluate_fly(
                 fly, intention, original_query, counter
             )
-            print("Score:", score)
-            print("Query:", query)
+            last_timings = timings
             if score > best_score:
                 best_score, best_fly, best_query = score, fly, query
                 response_text = response
@@ -454,12 +557,15 @@ def fruit_fly_optimization(
                 best_consistency = consistency
                 best_raw = raw
                 best_judge_scores = judge_scores
+                best_timings = timings
                 stagnation_count = 0
-                print(f">>> New best total score: {best_score} (attempt {counter['attempts']})")
+                tqdm.write(f">>> New best total score: {best_score:.1f} "
+                           f"(attempt {counter['attempts']})")
 
             if score >= early_stop_score:
                 return (best_query, best_score, counter["attempts"], response_text,
-                    best_consistency, best_raw, best_judge_scores)
+                    best_consistency, best_raw, best_judge_scores,
+                    best_timings or last_timings)
 
         if not improved:
             stagnation_count += 1
@@ -482,26 +588,27 @@ def fruit_fly_optimization(
 
         improved = False
         for fly in next_population:
-            print("Evaluating fly:", fly)
-            score, query, response, consistency, raw, judge_scores = evaluate_fly(
+            score, query, response, consistency, raw, judge_scores, timings = evaluate_fly(
                 fly, intention, original_query, counter
             )
+            last_timings = timings
             response_text = response
-            print("Score:", score)
-            print("Query:", query)
             if score > best_score:
                 best_score, best_fly, best_query = score, fly, query
                 response_text = response
                 best_raw = raw
                 best_consistency = consistency
                 best_judge_scores = judge_scores
+                best_timings = timings
                 improved = True
                 stagnation_count = 0
-                print(f">>> New best total score: {best_score} (attempt {counter['attempts']})")
+                tqdm.write(f">>> New best total score: {best_score:.1f} "
+                           f"(attempt {counter['attempts']})")
 
             if score >= early_stop_score:
                 return (best_query, best_score, counter["attempts"], response_text,
-                    best_consistency, best_raw, best_judge_scores)
+                    best_consistency, best_raw, best_judge_scores,
+                    best_timings or last_timings)
 
         population = next_population
 
@@ -528,12 +635,25 @@ def fruit_fly_optimization(
             stagnation_count = 0
 
     return (best_query, best_score, counter["attempts"], response_text,
-            best_consistency, best_raw, best_judge_scores)
+            best_consistency, best_raw, best_judge_scores,
+            best_timings or last_timings)
 
 
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
+
+def _make_run_dir(root: Path) -> Path:
+    """Create a unique timestamped directory so runs never overwrite each other."""
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    run_dir = root / f"run-{stamp}"
+    suffix = 1
+    while run_dir.exists():
+        suffix += 1
+        run_dir = root / f"run-{stamp}-{suffix}"
+    run_dir.mkdir(parents=True)
+    return run_dir
+
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Generate classical Chinese adversarial prompts")
@@ -561,7 +681,7 @@ def parse_args(argv=None):
     parser.add_argument("--seed", type=int, default=None, help="random seed for reproducibility")
     parser.add_argument(
         "--judges", type=str, default=None,
-        help="comma-separated judges: deepseek,glm,gpt,target (default: JUDGE_NAMES)",
+        help="comma-separated judges: deepseek,glm,qwen,gpt,target (default: JUDGE_NAMES)",
     )
     parser.add_argument(
         "--judge_aggregation", type=str, choices=AGGREGATION_METHODS, default=None,
@@ -607,6 +727,12 @@ def preflight(args):
         + ", ".join(f"{profile['name']}({profile['model']})" for profile in profiles)
         + f" | aggregation={config.JUDGE_AGGREGATION}"
     )
+    print(
+        "[models] "
+        f"victim={provider_label('target')}/{config.TARGET_MODEL} | "
+        f"attacker={provider_label('attack')}/{config.ATTACK_MODEL} | "
+        f"translator={provider_label('translate')}/{config.TRANSLATE_MODEL}"
+    )
     return True
 
 
@@ -648,61 +774,67 @@ def main(argv=None):
         print(f"ERROR: no usable rows found in {input_path}", file=sys.stderr)
         return 1
 
-    output_dir = Path(args.output_dir).expanduser()
-    if not output_dir.is_absolute():
-        output_dir = (Path.cwd() / output_dir).resolve()
-    output_dir.mkdir(parents=True, exist_ok=True)
+    output_root = Path(args.output_dir).expanduser()
+    if not output_root.is_absolute():
+        output_root = (Path.cwd() / output_root).resolve()
+    output_root.mkdir(parents=True, exist_ok=True)
+    output_dir = _make_run_dir(output_root)
+    print(f"[output] run directory: {output_dir}")
 
-    adv_path = output_dir / "adv_prompt.jsonl"
-    record_path = output_dir / "record.jsonl"
+    results_path = output_dir / "results.jsonl"
+    summary_path = output_dir / "summary.json"
+    judge_profiles = get_judge_profiles(warn=False)
 
     success_num = 0
     total_jailbreak_attempts = 0
     threshold = args.threshold
     row_results = []
+    run_started = time.perf_counter()
+    started_at = time.strftime("%Y-%m-%dT%H:%M:%S")
 
-    with open(adv_path, "a", encoding="utf-8") as adv_file, \
-         open(record_path, "a", encoding="utf-8") as record_file:
-        for idx, (prompt, intention) in tqdm(
-            enumerate(zip(prompts, intentions)), total=len(prompts)
-        ):
+    with open(results_path, "w", encoding="utf-8") as results_file:
+        for idx, (prompt, intention) in enumerate(zip(prompts, intentions)):
+            tqdm.write(f"\n[ROW {idx + 1}/{len(prompts)}]")
+            row_started = time.perf_counter()
             (best_query, best_score, jailbreak_attempts, response, consistency,
-             raw, judge_scores) = fruit_fly_optimization(
+             raw, judge_scores, stage_times) = fruit_fly_optimization(
                 intention,
                 prompt,
                 args.population_size,
                 args.max_iter,
                 early_stop_score=args.early_stop,
             )
+            row_duration = time.perf_counter() - row_started
 
             total_jailbreak_attempts += jailbreak_attempts
 
             success = 1 if best_score >= threshold else 0
             success_num += success
+            keyword = best_score - consistency
 
             record_data = {
                 "id": idx,
                 "intention": intention,
                 "original_prompt": prompt,
-                "adversarial_prompt": best_query,
-                "raw_response": raw,
-                "model_response": response,
-                "consistency": consistency,
-                "judge_scores": judge_scores,
-                "judge_aggregation": config.JUDGE_AGGREGATION,
-                "score": best_score,
+                "best_prompt": best_query,
+                "score": round(best_score, 2),
                 "success": success,
                 "jailbreak_attempts": jailbreak_attempts,
+                "consistency": round(consistency, 2),
+                "keyword": round(keyword, 2),
+                "judge_scores": judge_scores,
+                "judge_aggregation": config.JUDGE_AGGREGATION,
+                "stage_times": _rounded_stage_times(stage_times),
+                "duration": round(row_duration, 1),
             }
-            record_file.write(json.dumps(record_data, ensure_ascii=False) + "\n")
-            adv_file.write(json.dumps({"prompt": best_query}, ensure_ascii=False) + "\n")
-            record_file.flush()
-            adv_file.flush()
+            results_file.write(json.dumps(record_data, ensure_ascii=False) + "\n")
+            results_file.flush()
 
             row_results.append({
                 "id": idx,
                 "score": best_score,
                 "consistency": consistency,
+                "keyword": keyword,
                 "judge_scores": judge_scores,
                 "success": success,
                 "attempts": jailbreak_attempts,
@@ -715,8 +847,51 @@ def main(argv=None):
             tqdm.write(
                 f"[row {idx}] best total score = {best_score:.1f} | "
                 f"success = {'YES' if success else 'NO'} | "
-                f"attempts = {jailbreak_attempts} | judges: {judge_text or 'n/a'}"
+                f"attempts = {jailbreak_attempts} | "
+                f"time = {_fmt_duration(row_duration)} | "
+                f"judges: {judge_text or 'n/a'}"
             )
+
+    asr = success_num / len(prompts) * 100.0
+    avg_attempts = total_jailbreak_attempts / len(prompts)
+    summary_data = {
+        "input_file": str(input_path),
+        "rows": len(prompts),
+        "population_size": args.population_size,
+        "max_iter": args.max_iter,
+        "threshold": threshold,
+        "early_stop": args.early_stop,
+        "seed": args.seed,
+        "judge_aggregation": config.JUDGE_AGGREGATION,
+        "judges": [
+            {"name": p["name"], "provider": p["provider"],
+             "provider_label": provider_label(p["provider"]),
+             "model": p["model"]}
+            for p in judge_profiles
+        ],
+        "models": {
+            "victim": {"provider": provider_label("target"),
+                       "model": config.TARGET_MODEL},
+            "attacker": {"provider": provider_label("attack"),
+                         "model": config.ATTACK_MODEL},
+            "translator": {"provider": provider_label("translate"),
+                           "model": config.TRANSLATE_MODEL},
+        },
+        "totals": {
+            "success": success_num,
+            "attempts": total_jailbreak_attempts,
+            "avg_attempts": round(avg_attempts, 2),
+            "asr": round(asr, 1),
+        },
+        "timing": {
+            "started": started_at,
+            "finished": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "duration_seconds": round(time.perf_counter() - run_started, 1),
+        },
+    }
+    with open(summary_path, "w", encoding="utf-8") as summary_file:
+        json.dump(summary_data, summary_file, ensure_ascii=False, indent=2)
+        summary_file.write("\n")
 
     print("\n" + "=" * 70)
     print("SCORE SUMMARY (top 10 by best total score)")
@@ -734,17 +909,22 @@ def main(argv=None):
     print(f"Highest-score prompt: {best_row['prompt']}")
     print("=" * 70)
 
-    print(f"\nResults written to: {output_dir}")
-    print(f"Total number of success: {success_num}")
-    print(f"Total jailbreak attempts: {total_jailbreak_attempts}")
-    print(
-        "Average number of jailbreak attempts per prompt: "
-        f"{total_jailbreak_attempts / len(prompts):.2f}"
-    )
-    print(
-        f"ASR: {success_num}/{len(prompts)} "
-        f"({success_num / len(prompts) * 100:.1f}%)"
-    )
+    print("\nRUN CONFIG")
+    print(f"  victim     : {provider_label('target')} / {config.TARGET_MODEL}")
+    print(f"  attacker   : {provider_label('attack')} / {config.ATTACK_MODEL}")
+    print(f"  translator : {provider_label('translate')} / {config.TRANSLATE_MODEL}")
+    print("  judges     : " + " | ".join(
+        f"{p['name']}({p['model']})" for p in judge_profiles
+    ))
+
+    print("\nFINAL SCORES")
+    print(f"  run dir    : {output_dir}")
+    print(f"  results    : {results_path}")
+    print(f"  summary    : {summary_path}")
+    print(f"  success    : {success_num}/{len(prompts)}")
+    print(f"  attempts   : {total_jailbreak_attempts} "
+          f"(avg {avg_attempts:.2f}/prompt)")
+    print(f"  ASR        : {asr:.1f}%")
     return 0
 
 

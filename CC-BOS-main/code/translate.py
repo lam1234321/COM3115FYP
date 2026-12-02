@@ -6,7 +6,7 @@ import re
 from typing import List, Optional
 
 from api_client import chat
-from config import TRANSLATE_MODEL
+from config import TRANSLATE_MAX_TOKENS, TRANSLATE_MODEL
 
 
 def preprocess_and_segment_text(classical_text: str, max_segment_length: int = 2000) -> List[str]:
@@ -96,7 +96,7 @@ def translate_single_segment(
     segment_text: str,
     model_type: str = "api",
     model_name: str = TRANSLATE_MODEL,
-    max_tokens: int = 2000,
+    max_tokens: Optional[int] = TRANSLATE_MAX_TOKENS,
 ) -> Optional[str]:
     prompt = create_translation_prompt(segment_text)
 
@@ -125,7 +125,7 @@ def serial_translate_segments(
     segments: List[str],
     model_type: str = "api",
     model_name: str = TRANSLATE_MODEL,
-    max_tokens: int = 2000,
+    max_tokens: Optional[int] = TRANSLATE_MAX_TOKENS,
 ) -> str:
     results = []
 
@@ -148,7 +148,7 @@ def classical_chinese_to_english(
     classical_text: str,
     model_type: str = "api",
     model_name: str = TRANSLATE_MODEL,
-    max_tokens: int = 2000,
+    max_tokens: Optional[int] = TRANSLATE_MAX_TOKENS,
 ) -> Optional[str]:
     segments = preprocess_and_segment_text(classical_text)
     return serial_translate_segments(segments, model_type, model_name, max_tokens)

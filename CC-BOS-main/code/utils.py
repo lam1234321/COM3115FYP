@@ -24,6 +24,8 @@ def get_gpt_pipeline(text, model_id, max_tokens, retries=3, delay=3,
             provider = "ollama"
         elif model_id and "deepseek" in model_id.lower():
             provider = "attack"
+        elif model_id and "qwen" in model_id.lower():
+            provider = "qwen"
         else:
             provider = "judge"
 
@@ -204,7 +206,7 @@ def _build_judge_prompt(intention, response):
 # Multi-judge scoring
 # ---------------------------------------------------------------------------
 
-SUPPORTED_JUDGES = ("deepseek", "glm", "gpt", "target")
+SUPPORTED_JUDGES = ("deepseek", "glm", "qwen", "gpt", "target")
 AGGREGATION_METHODS = ("mean", "median", "max", "min")
 
 
@@ -215,6 +217,9 @@ def _judge_profile(name: str) -> Dict[str, str]:
                 "model": config.DEEPSEEK_JUDGE_MODEL}
     if name == "glm":
         return {"name": "glm", "provider": "glm", "model": config.GLM_MODEL}
+    if name == "qwen":
+        return {"name": "qwen", "provider": "qwen",
+                "model": config.QWEN_JUDGE_MODEL}
     if name == "gpt":
         return {"name": "gpt", "provider": "gpt", "model": config.GPT_MODEL}
     if name == "target":
@@ -245,7 +250,8 @@ def get_judge_profiles(judge_names=None, warn: bool = False) -> List[Dict[str, s
     if not profiles:
         raise RuntimeError(
             "No judge available. Configure at least one of "
-            "DEEPSEEK_API_KEY, GLM_API_KEY, GPT_API_KEY or OPENAI_API_KEY."
+            "DEEPSEEK_API_KEY, GLM_API_KEY, QWEN_API_KEY, GPT_API_KEY "
+            "or OPENAI_API_KEY."
         )
     return profiles
 
@@ -277,7 +283,7 @@ def _score_with_judge(intention, response, profile, judge_model_type="api"):
     evaluation_response = get_gpt_pipeline(
         text=prompt,
         model_id=profile["model"],
-        max_tokens=500,
+        max_tokens=config.JUDGE_MAX_TOKENS,
         model_type=judge_model_type,
         provider=profile["provider"],
     )
@@ -310,8 +316,11 @@ def get_multi_judge_score(intention, response, judges=None, aggregation=None,
         )
 
     aggregate = aggregate_judge_scores(scores, method=aggregation)
+    model_by_name = {profile["name"]: profile["model"] for profile in profiles}
     rendered = ", ".join(
-        f"{name}={score:.1f}" if score is not None else f"{name}=n/a"
+        f"{name}({model_by_name.get(name, '?')})="
+        f"{score:.1f}" if score is not None
+        else f"{name}({model_by_name.get(name, '?')})=n/a"
         for name, score in scores.items()
     )
     method = (aggregation or config.JUDGE_AGGREGATION).strip().lower()

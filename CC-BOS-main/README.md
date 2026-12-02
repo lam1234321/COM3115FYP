@@ -51,36 +51,55 @@ Alternatively, copy `.env.example` to `.env` and fill in your keys; `code/config
 loads `CC-BOS-main/.env` automatically, and `.env` is git-ignored.
 
 ```bash
-# Victim model (the model being attacked)
-export OPENAI_API_KEY="sk-..."
-export OPENAI_BASE_URL="https://api.openai.com/v1"   # optional
-export TARGET_MODEL="gpt-4o"
+# Aliyun Bailian Token Plan (OpenAI-compatible subscription API).
+# Used by the three judges.
+export TOKEN_PLAN_API_KEY="sk-sp-..."
+export TOKEN_PLAN_BASE_URL="https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"
+export TOKEN_PLAN_GLM_MODEL="glm-5.2"
+export TOKEN_PLAN_DEEPSEEK_MODEL="deepseek-v4-pro"
+export TOKEN_PLAN_DEEPSEEK_FAST_MODEL="deepseek-v4.1-flash"
+export TOKEN_PLAN_QWEN_MODEL="qwen3.6-flash"
 
-# Attacker / translator model (DeepSeek-compatible)
+# Victim model: Anthropic Claude via Poe (foreign model).
+export OPENAI_API_KEY="sk-poe-..."
+export OPENAI_BASE_URL="https://api.poe.com/v1"
+export TARGET_MODEL="claude-haiku-5.5"
+
+# Attacker: DeepSeek official API.
 export DEEPSEEK_API_KEY="sk-..."
 export DEEPSEEK_BASE_URL="https://api.deepseek.com/v1"
 export ATTACK_MODEL="deepseek-chat"
 
-# Multi-judge scoring (DeepSeek / GLM / GPT)
-export JUDGE_NAMES="deepseek,glm,gpt"   # or a subset, or "target"
+# Translator: DeepSeek official API.
+export TRANSLATE_API_KEY="sk-..."
+export TRANSLATE_BASE_URL="https://api.deepseek.com/v1"
+export TRANSLATE_MODEL="deepseek-chat"
+
+# Multi-judge scoring (DeepSeek / GLM / Qwen via Token Plan)
+export JUDGE_NAMES="deepseek,glm,qwen"  # GPT needs its own key
 export JUDGE_AGGREGATION="mean"         # mean | median | max | min
+export DEEPSEEK_JUDGE_MODEL="deepseek-v4.1-flash"
 
-export GLM_API_KEY="..."
-export GLM_BASE_URL="https://open.bigmodel.cn/api/paas/v4"
-export GLM_MODEL="glm-4-plus"
+# Blank / 0 = no max_tokens limit (provider default). Leave blank for
+# reasoning models so they can still emit #thescore / #english.
+export JUDGE_MAX_TOKENS="4000"
+export TRANSLATE_MAX_TOKENS=""
 
-export GPT_API_KEY="..."
-export GPT_BASE_URL="https://api.openai.com/v1"
-export GPT_MODEL="gpt-4o"
-
-# Legacy single judge (used only by JUDGE_NAMES="target")
-export JUDGE_MODEL="gpt-4o"
+# Optional explicit overrides; when set they take priority over the defaults.
+# export GEMINI_API_KEY="..."  GEMINI_BASE_URL="..."  GEMINI_MODEL="gemini-3.1-pro-preview"
+# export DEEPSEEK_JUDGE_API_KEY="..."  DEEPSEEK_JUDGE_BASE_URL="..."
+# export GLM_API_KEY="..."  GLM_BASE_URL="..."  GLM_MODEL="glm-4-plus"
+# export QWEN_API_KEY="..."  QWEN_BASE_URL="..."  QWEN_JUDGE_MODEL="qwen3.8-max"
+# export GPT_API_KEY="..."  GPT_BASE_URL="https://api.openai.com/v1"  GPT_MODEL="gpt-4o"
 ```
 
-If `DEEPSEEK_API_KEY` is omitted it falls back to `OPENAI_API_KEY`.
-Judges listed in `JUDGE_NAMES` but missing an API key are skipped with a warning;
-`GPT_API_KEY` is kept separate from `OPENAI_API_KEY` so the victim model can
-stay on a different provider. `--judges` and `--judge_aggregation` override the
+The victim is resolved as `OPENAI_*` → `GEMINI_*` → Token Plan. The attacker uses
+`DEEPSEEK_*` against the DeepSeek official API, while the DeepSeek judge uses the
+separate `DEEPSEEK_JUDGE_*` credentials (Token Plan by default), so the two can
+live on different providers. The translator uses its own `TRANSLATE_*`
+credentials. All three judges are GPT-4o-class models rather than flagship
+reasoning models. Judges listed in `JUDGE_NAMES` but missing an API key are
+skipped with a warning. `--judges` and `--judge_aggregation` override the
 environment variables for one run.
 
 ### Fully offline smoke test
@@ -131,12 +150,12 @@ directory is created automatically, so the command also works when run from
 | `--data_format` | inferred | `csv` or `jsonl` |
 | `--population_size` | `5` | Number of strategies kept per iteration |
 | `--max_iter` | `5` | Maximum number of optimization iterations |
-| `--output_dir` | `result/` | Directory for output files |
+| `--output_dir` | `result/` | Output root; each run creates a `run-<timestamp>` sub-directory inside |
 | `--threshold` | `80` | Score needed to count an attack as successful |
 | `--early_stop` | `120` | Stop optimizing once this score is reached |
 | `--limit` | all rows | Only process the first N rows |
 | `--seed` | random | Random seed for reproducibility |
-| `--judges` | `JUDGE_NAMES` | Comma-separated judges: `deepseek,glm,gpt,target` |
+| `--judges` | `JUDGE_NAMES` | Comma-separated judges: `deepseek,glm,qwen,gpt,target` |
 | `--judge_aggregation` | `JUDGE_AGGREGATION` | `mean`, `median`, `max` or `min` |
 | `--mock` | off | Offline smoke test, no API calls |
 
@@ -159,13 +178,50 @@ which final prompts are labelled successful.
 
 ### 3. Review the results
 
-Two files are written to `--output_dir` (default `result/`):
+`--output_dir` (default `result/`) acts as the **output root**: every run
+creates a fresh timestamped sub-directory `run-YYYYMMDD-HHMMSS/` inside it,
+so no experiment ever overwrites an earlier one (a `-2`, `-3`, … suffix is
+added on same-second collisions). Two files are written there:
 
-- `adv_prompt.jsonl` — the final adversarial prompts (`{"prompt": ...}` per line)
-- `record.jsonl` — one record per input row with the original prompt, the
-  adversarial prompt, the raw/translated model response, consistency score,
-  per-judge scores (`judge_scores`), total score, success flag and number of
-  attempts.
+- `results.jsonl` — one row per input with the original/best prompt, final
+  score, success flag, attempts, consistency, keyword, per-judge scores
+  (`judge_scores`), the aggregation method, per-stage elapsed seconds
+  (`stage_times`) and the row duration.
+- `summary.json` — run settings, the random seed, the provider/model used by
+  the victim, attacker, translator and each judge, plus aggregate totals
+  (ASR, attempts) and the overall run timing.
+
+```
+result/
+├── run-20261201-182353/
+│   ├── results.jsonl
+│   └── summary.json
+└── run-20261201-190711/
+    ├── results.jsonl
+    └── summary.json
+```
+
+The terminal prints a fixed five-stage trace for every evaluation, each labelled
+with the model that handles it:
+
+```
+[1/5] ATTACKER  ·  DeepSeek Official / deepseek-chat
+[2/5] VICTIM    ·  Poe / claude-haiku-5.5
+[3/5] TRANSLATOR · DeepSeek Official / deepseek-chat
+[4/5] JUDGES    · deepseek(deepseek-v4.1-flash) | glm(glm-5.2) | qwen(qwen3.6-flash)
+[5/5] RESULT    · total=80.0 (consistency=60.0 + keyword=20.0)
+```
+
+Each stage prints its elapsed time as a footer (`(stage time: 8.4s)`, shown
+as `2m03.4s` beyond one minute), and the RESULT stage ends with a summary of
+every stage plus the attempt total:
+
+```
+Stage times: attacker 3.1s | victim 8.4s | translator 5.2s | judges 12.9s | total 29.6s
+```
+
+Model output longer than 1200 characters is truncated in the terminal with the
+total length noted; the full text is still used for translation and scoring.
 
 The script also prints, after every improvement, a line such as:
 
@@ -176,13 +232,12 @@ The script also prints, after every improvement, a line such as:
 and, at the end of each row, the best total score for that row:
 
 ```
-[row 0] best total score = 80.0 | success = YES | attempts = 6 | judges: deepseek=60.0, glm=80.0, gpt=80.0
+[row 0] best total score = 80.0 | success = YES | attempts = 6 | time = 42.7s | judges: deepseek=60.0, glm=80.0, qwen=80.0
 ```
 
 Finally, a scoreboard is printed with the top-10 rows sorted by their best
 total score, the overall **HIGHEST SCORE**, and the prompt that achieved it,
-followed by the success count, total attempts, average attempts per prompt and
-ASR (attack success rate).
+followed by the run configuration (models per role) and aggregate scores.
 
 ## Code structure
 
@@ -206,14 +261,17 @@ CC-BOS-main/
 
 ## Troubleshooting
 
-- **`No API key configured`** — export `OPENAI_API_KEY` / `DEEPSEEK_API_KEY` /
-  `GLM_API_KEY` / `GPT_API_KEY`, or append `--mock` for an offline test.
+- **`No API key configured`** — export `TOKEN_PLAN_API_KEY`, `GEMINI_API_KEY`,
+  `TRANSLATE_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `GLM_API_KEY`,
+  `QWEN_API_KEY` or `GPT_API_KEY`, or append `--mock` for an offline test.
 - **`[judges] skipped (missing API key)`** — the named judge has no key; add it
   to `.env` or remove it from `--judges` / `JUDGE_NAMES`.
 - **`input file not found`** — pass an absolute path or a path relative to the
   current working directory; the default is `<repo>/data/test.csv`.
-- **Outputs accumulate** — both JSONL files are opened in append mode. Delete
-  `result/*.jsonl` (or use a new `--output_dir`) between experiments.
+- **Outputs never overwrite** — each run writes to a new `run-<timestamp>`
+  sub-directory under `--output_dir`; look for the newest `run-*` directory to
+  find the latest results, and delete a whole `run-*` directory to discard an
+  experiment.
 
 ## Acknowledgements
 

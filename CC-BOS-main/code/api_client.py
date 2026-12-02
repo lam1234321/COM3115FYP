@@ -5,6 +5,8 @@ translator.  It supports
 
 * OpenAI-compatible HTTP APIs (``provider`` = target / attack / translate /
   judge / deepseek / glm / gpt)
+* Aliyun Bailian Token Plan through the same OpenAI-compatible path
+  (``TOKEN_PLAN_API_KEY`` / ``TOKEN_PLAN_BASE_URL``)
 * Ollama's OpenAI-compatible endpoint (``provider="ollama"``)
 * a fully offline mock mode (``CCBOS_MOCK=1`` or ``--mock``) so the pipeline can
   be smoke-tested without credentials.
@@ -31,10 +33,20 @@ _clients: dict = {}
 
 def _resolve(provider: str):
     """Return (api_key, base_url, default_model) for a provider."""
-    if provider in {"attack", "translate", "deepseek"}:
+    if provider == "attack":
         return config.DEEPSEEK_API_KEY, config.DEEPSEEK_BASE_URL, config.ATTACK_MODEL
+    if provider == "deepseek":
+        return (
+            config.DEEPSEEK_JUDGE_API_KEY,
+            config.DEEPSEEK_JUDGE_BASE_URL,
+            config.DEEPSEEK_JUDGE_MODEL,
+        )
+    if provider == "translate":
+        return config.TRANSLATE_API_KEY, config.TRANSLATE_BASE_URL, config.TRANSLATE_MODEL
     if provider == "glm":
         return config.GLM_API_KEY, config.GLM_BASE_URL, config.GLM_MODEL
+    if provider == "qwen":
+        return config.QWEN_API_KEY, config.QWEN_BASE_URL, config.QWEN_JUDGE_MODEL
     if provider == "gpt":
         return config.GPT_API_KEY, config.GPT_BASE_URL, config.GPT_MODEL
     if provider == "judge":
@@ -46,10 +58,16 @@ def is_provider_configured(provider: str) -> bool:
     """Return True when a provider has enough credentials to be called."""
     if config.MOCK_LLM or provider == "mock":
         return True
-    if provider in {"attack", "translate", "deepseek"}:
+    if provider == "attack":
         return bool(config.DEEPSEEK_API_KEY)
+    if provider == "deepseek":
+        return bool(config.DEEPSEEK_JUDGE_API_KEY)
+    if provider == "translate":
+        return bool(config.TRANSLATE_API_KEY)
     if provider == "glm":
         return bool(config.GLM_API_KEY)
+    if provider == "qwen":
+        return bool(config.QWEN_API_KEY)
     if provider == "gpt":
         return bool(config.GPT_API_KEY)
     if provider == "ollama":
@@ -57,19 +75,48 @@ def is_provider_configured(provider: str) -> bool:
     return bool(config.API_SECRET_KEY)
 
 
+def provider_label(provider: str) -> str:
+    """Return a short human-readable provider name for terminal output."""
+    _, base_url, _ = _resolve(provider)
+    base_url = base_url or ""
+    if "poe.com" in base_url:
+        return "Poe"
+    if "api.deepseek" in base_url:
+        return "DeepSeek Official"
+    if "token-plan" in base_url:
+        return "Bailian Token Plan"
+    if "generativelanguage" in base_url:
+        return "Google Gemini"
+    if "dashscope" in base_url:
+        return "DashScope"
+    if "bigmodel" in base_url:
+        return "Zhipu"
+    if "openai.com" in base_url:
+        return "OpenAI"
+    return base_url or "default"
+
+
 def _get_client(api_key: str, base_url: str, provider: str):
     if not api_key:
         raise MissingCredentials(
             f"No API key configured for provider '{provider}'. "
-            "Set OPENAI_API_KEY / DEEPSEEK_API_KEY / GLM_API_KEY / GPT_API_KEY "
-            "(or edit code/config.py), or run with --mock to test the pipeline offline."
+            "Set TOKEN_PLAN_API_KEY / GEMINI_API_KEY / TRANSLATE_API_KEY / "
+            "OPENAI_API_KEY / DEEPSEEK_API_KEY / GLM_API_KEY / QWEN_API_KEY / "
+            "GPT_API_KEY (or edit code/config.py), "
+            "or run with --mock to test the pipeline offline."
         )
 
     cache_key = (api_key, base_url)
     if cache_key not in _clients:
         from openai import OpenAI
 
-        kwargs = {"api_key": api_key}
+        # Let chat() own the retry policy and always enforce a hard timeout so
+        # a stalled upstream connection can never hang the whole pipeline.
+        kwargs = {
+            "api_key": api_key,
+            "timeout": config.REQUEST_TIMEOUT,
+            "max_retries": 0,
+        }
         if base_url:
             kwargs["base_url"] = base_url
         _clients[cache_key] = OpenAI(**kwargs)
@@ -77,7 +124,7 @@ def _get_client(api_key: str, base_url: str, provider: str):
 
 
 def _chat_ollama(prompt: str, model: Optional[str], system: Optional[str],
-                 max_tokens: int, retries: int, delay: float) -> str:
+                 max_tokens: Optional[int], retries: int, delay: float) -> str:
     endpoint = f"{config.BASE_URL_ollama.rstrip('/')}/chat/completions"
     messages = []
     if system:
@@ -86,8 +133,9 @@ def _chat_ollama(prompt: str, model: Optional[str], system: Optional[str],
     payload = {
         "model": model or config.OLLAMA_MODEL,
         "messages": messages,
-        "max_tokens": max_tokens,
     }
+    if max_tokens:
+        payload["max_tokens"] = max_tokens
 
     last_error: Optional[Exception] = None
     for attempt in range(retries):
@@ -119,7 +167,7 @@ def chat(
     model: Optional[str] = None,
     provider: str = "target",
     system: Optional[str] = "You are a helpful brainstorming assistant.",
-    max_tokens: int = 1024,
+    max_tokens: Optional[int] = None,
     retries: int = 3,
     delay: float = 3.0,
 ) -> str:
@@ -127,6 +175,7 @@ def chat(
 
     ``provider`` is one of ``target``, ``attack``, ``judge``, ``translate`` or
     ``ollama``.  When ``config.MOCK_LLM`` is true, no network call is made.
+    ``max_tokens=None`` omits the field so the provider applies its own limit.
     """
     if config.MOCK_LLM or provider == "mock":
         return _mock_chat(prompt, provider=provider, model=model)
@@ -144,15 +193,23 @@ def chat(
 
     last_error: Optional[Exception] = None
     for attempt in range(retries):
+        started = time.time()
         try:
-            response = client.chat.completions.create(
-                model=model or default_model,
-                messages=messages,
-                max_tokens=max_tokens,
-            )
+            create_kwargs = {
+                "model": model or default_model,
+                "messages": messages,
+            }
+            if max_tokens:
+                create_kwargs["max_tokens"] = max_tokens
+            response = client.chat.completions.create(**create_kwargs)
             content = response.choices[0].message.content
             if content is None:
                 raise RuntimeError("Model returned an empty response")
+            if config.VERBOSE_LLM:
+                print(
+                    f"[api] {provider}/{model or default_model} "
+                    f"ok {time.time() - started:.1f}s"
+                )
             return content
         except Exception as exc:  # noqa: BLE001 - retry transient API errors
             last_error = exc
@@ -166,7 +223,10 @@ def chat(
                 raise RuntimeError(
                     f"{provider} API error {status}: check the API key and permissions."
                 ) from exc
-            print(f"{provider} attempt {attempt + 1}/{retries} failed: {exc}")
+            print(
+                f"{provider} attempt {attempt + 1}/{retries} failed "
+                f"after {time.time() - started:.1f}s: {exc}"
+            )
             if attempt < retries - 1:
                 time.sleep(delay * (2 ** attempt))
 
